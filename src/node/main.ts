@@ -81,6 +81,9 @@ const audit = new AuditLog();
 let stopped = false;
 let reconnectMs = 1000;
 let activeSocket: WebSocket | null = null;
+let gatewayAcknowledgedAt: string | null = null;
+let runtimeStatusWrite: Promise<void> | undefined;
+let runtimeStatusDirty = false;
 // A v2 node remains usable through a historical v1 gateway for synchronous calls. Durable requests
 // stay refused until the gateway explicitly admits v2 in the hello acknowledgement.
 let negotiatedProtocol: ReachProtocolVersion = REACH_PROTOCOL_V1;
@@ -806,18 +809,38 @@ async function resumeOneBootRead(taskId: string): Promise<void> {
   }
 }
 
+function publishRuntimeObservation(): Promise<void> {
+  runtimeStatusDirty = true;
+  if (runtimeStatusWrite) return runtimeStatusWrite;
+  runtimeStatusWrite = (async () => {
+    try {
+      while (runtimeStatusDirty) {
+        runtimeStatusDirty = false;
+        const access = await currentAccess();
+        const connected = activeSocket?.readyState === WebSocket.OPEN;
+        await writeRuntimeStatus(config.nodeId, {
+          pid: process.pid,
+          connected,
+          registeredAt: connected ? gatewayAcknowledgedAt : null,
+          gateway: new URL(config.gatewayWs).origin,
+          access,
+          updatedAt: new Date().toISOString()
+        });
+      }
+    } finally {
+      runtimeStatusWrite = undefined;
+    }
+  })();
+  return runtimeStatusWrite;
+}
+
 async function publishStatus(): Promise<void> {
+  // Owner-local reachability must not go stale just because coordinator evidence is slow.
+  await publishRuntimeObservation();
   const access = await currentAccess();
   const scheduler = redactWorkStatusForShare(await coordinatedStatus()) as SchedulerSnapshot;
   const json = JSON.stringify({ access, scheduler });
   const connected = activeSocket?.readyState === WebSocket.OPEN;
-  await writeRuntimeStatus(config.nodeId, {
-    pid: process.pid,
-    connected,
-    gateway: new URL(config.gatewayWs).origin,
-    access,
-    updatedAt: new Date().toISOString()
-  });
   if (json !== lastStatusJson && connected && activeSocket) {
     const status: NodeStatus = { type: 'status', access, scheduler };
     activeSocket.send(JSON.stringify(status));
@@ -859,6 +882,7 @@ async function connect(): Promise<void> {
     reconnectMs = 1000;
     lastAliveAt = Date.now();
     activeSocket = ws;
+    gatewayAcknowledgedAt = null;
     negotiatedProtocol = REACH_PROTOCOL_V1;
     negotiatedCapabilities = [];
     lastStatusJson = '';
@@ -895,6 +919,8 @@ async function connect(): Promise<void> {
         const admitted = negotiation.acknowledge(parsed);
         negotiatedProtocol = admitted.version;
         negotiatedCapabilities = admitted.capabilities;
+        gatewayAcknowledgedAt = new Date().toISOString();
+        void publishRuntimeObservation().catch(() => undefined);
       } catch { ws.close(1008, 'invalid protocol acknowledgement'); }
       return;
     }
@@ -929,6 +955,7 @@ async function connect(): Promise<void> {
     negotiation?.close();
     if (activeSocket === ws) {
       activeSocket = null;
+      gatewayAcknowledgedAt = null;
       negotiatedProtocol = REACH_PROTOCOL_V1;
       negotiatedCapabilities = [];
     }

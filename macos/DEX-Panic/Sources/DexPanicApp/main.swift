@@ -13,6 +13,7 @@ final class DEXPanicMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var menu = NSMenu(title: "DEX//PANIC")
     private var timer: Timer?
     private var probes: [ServiceProbe] = []
+    private var reach = ReachObservation.unknown
     private var priorStates: [String: ServiceState] = [:]
     private var refreshInFlight = false
     private var actionInFlight = false
@@ -44,7 +45,7 @@ final class DEXPanicMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         deckModel.onInspectTasks = { [weak self] in self?.inspectTaskAutopsy() }
         rebuildMenu()
         refresh()
-        timer = Timer.scheduledTimer(timeInterval: 20, target: self,
+        timer = Timer.scheduledTimer(timeInterval: 10, target: self,
                                      selector: #selector(tick), userInfo: nil, repeats: true)
     }
 
@@ -64,11 +65,18 @@ final class DEXPanicMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             let started = ProcessInfo.processInfo.systemUptime
-            let fresh = HostProfile.macBook.services.map { self.launchd.probe($0) }
+            let services = HostProfile.macBook.services
+            let observations = ParallelServiceProbes()
+            DispatchQueue.concurrentPerform(iterations: services.count) { index in
+                observations.put(self.launchd.probe(services[index]), at: index)
+            }
+            let fresh = observations.ordered
+            let reach = ReachObservation.readLocalMacBook()
             let elapsedMs = max(0, Int((ProcessInfo.processInfo.systemUptime - started) * 1000))
             DispatchQueue.main.async {
                 self.refreshInFlight = false
                 self.probes = fresh
+                self.reach = reach
                 self.lastCheck = Date()
                 self.lastProbeCycleMilliseconds = elapsedMs
                 for probe in fresh {
@@ -87,6 +95,11 @@ final class DEXPanicMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateDeck() {
         deckModel.probes = probes
+        deckModel.reach = reach
+        if reach.checkedAt != nil {
+            deckModel.authorityNote = reach.ownerPolicy
+            deckModel.authorityChecked = reach.checkedAt
+        }
         deckModel.lastChecked = lastCheck
         deckModel.actionInFlight = actionInFlight
         deckModel.refreshInFlight = refreshInFlight
@@ -159,6 +172,11 @@ final class DEXPanicMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .unknown: statusText = "Unknown / checking"
         }
         menu.addItem(item("DEX//PANIC  •  \(statusText)", enabled: false))
+        menu.addItem(item("Gateway: \(reach.connection.label)", enabled: false))
+        menu.addItem(item("Owner access: \(reach.ownerPolicy)", enabled: false))
+        if let since = reach.registeredAt {
+            menu.addItem(item("Verified link since \(DateFormatter.localizedString(from: since, dateStyle: .none, timeStyle: .medium))", enabled: false))
+        }
         if let lastCheck {
             menu.addItem(item("Checked \(DateFormatter.localizedString(from: lastCheck, dateStyle: .none, timeStyle: .medium))", enabled: false))
         }
@@ -294,7 +312,7 @@ final class DEXPanicMenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             workEvidence: deckModel.capacityEvidence, workSnapshots: deckModel.workSnapshots,
             classifiedWork: deckModel.classifiedWork, taskAutopsies: deckModel.taskAutopsies,
             authorityNote: deckModel.authorityNote, authorityChecked: deckModel.authorityChecked,
-            logFull: logFull, incidents: ledger.recent(limit: 24)))
+            logFull: logFull, incidents: ledger.recent(limit: 24), reach: reach))
         let clipboard = NSPasteboard.general
         clipboard.clearContents()
         if clipboard.setString(report, forType: .string) {

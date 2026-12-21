@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { withFileLock } from '../src/shared/state-io.js';
+import { capacityBootRelation, withFileLock } from '../src/shared/state-io.js';
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -74,4 +74,15 @@ test('scoped lock patience lets decisive work wait out contention; elsewhere the
     r2(); await holder2;
     assert.throws(() => withLockPatience(0, async () => 1), /lock patience/);
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
+});
+
+
+test('capacity lock boot evidence distinguishes prior boot only on the same host', () => {
+  const current = { host: 'a'.repeat(64), boot: 'b'.repeat(64) };
+  assert.equal(capacityBootRelation(current, current), 'same');
+  assert.equal(capacityBootRelation({ ...current, boot: 'c'.repeat(64) }, current), 'different');
+  assert.equal(capacityBootRelation({ host: 'd'.repeat(64), boot: 'c'.repeat(64) }, current), 'unknown');
+  assert.equal(capacityBootRelation({ ...current, boot: 'invalid' }, current), 'unknown');
+  assert.equal(capacityBootRelation(current, undefined), 'unknown');
+  assert.equal(capacityBootRelation(undefined, current), 'unknown');
 });

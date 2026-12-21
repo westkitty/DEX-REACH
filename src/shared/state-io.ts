@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process';
+import os from 'node:os';
+import { promisify } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -37,18 +40,57 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-type LockOwner = { pid: number; createdAt: number; token: string };
+type CapacityBootOwner = { host: string; boot: string };
+const nativeUUID = /^(?!00000000-0000-0000-0000-000000000000$)[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const privateIdentityHash = /^[a-f\d]{64}$/;
+const execFileAsync = promisify(execFile);
+let cachedCapacityBootOwner: Promise<CapacityBootOwner | undefined> | undefined;
+
+async function readCapacityBootOwner(): Promise<CapacityBootOwner | undefined> {
+  const options = { encoding: 'utf8' as const, timeout: 1500, maxBuffer: 64 * 1024 };
+  try {
+    const [{ stdout: hardware }, { stdout: session }] = await Promise.all([
+      execFileAsync('/usr/sbin/ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], options),
+      execFileAsync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], options)
+    ]);
+    const uuid = /^\s*"IOPlatformUUID"\s*=\s*"([^"]+)"\s*$/m.exec(hardware)?.[1];
+    const boot = session.trim();
+    if (!uuid || !nativeUUID.test(uuid) || !nativeUUID.test(boot)) return undefined;
+    const digest = (kind: string, id: string) =>
+      crypto.createHash('sha256').update(`dex-reach.capacity-lock:${kind}:${id.toLowerCase()}`).digest('hex');
+    return { host: digest('host', uuid), boot: digest('boot', boot) };
+  } catch {
+    return undefined;
+  }
+}
+function capacityBootOwner(file: string): Promise<CapacityBootOwner | undefined> | undefined {
+  if (process.platform !== 'darwin') return undefined;
+  try {
+    if (path.resolve(file) !== path.join(os.userInfo().homedir, '.dex-reach', 'coordinator', 'capacity-profile.lock')) return undefined;
+  } catch {
+    return undefined;
+  }
+  return cachedCapacityBootOwner ??= readCapacityBootOwner();
+}
+/** Only same-host, valid prior-boot evidence permits recovery despite a reused live PID. */
+export function capacityBootRelation(record: unknown, current: CapacityBootOwner | undefined): 'same' | 'different' | 'unknown' {
+  if (!current || !record || typeof record !== 'object') return 'unknown';
+  const { host, boot } = record as Partial<CapacityBootOwner>;
+  if (typeof host !== 'string' || typeof boot !== 'string' || !privateIdentityHash.test(host) || !privateIdentityHash.test(boot) || host !== current.host) return 'unknown';
+  return boot === current.boot ? 'same' : 'different';
+}
+type LockOwner = { pid: number; createdAt: number; token: string; capacityBoot?: CapacityBootOwner };
 type HeldLock = { handle: fs.FileHandle; token: string; dev: number; ino: number };
 
 async function exists(file: string): Promise<boolean> {
   try { await fs.access(file); return true; } catch { return false; }
 }
 
-async function openOwnedLock(file: string): Promise<HeldLock> {
+async function openOwnedLock(file: string, capacityBoot?: CapacityBootOwner): Promise<HeldLock> {
   const token = crypto.randomUUID();
   const handle = await fs.open(file, 'wx', 0o600);
   try {
-    await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now(), token } satisfies LockOwner) + '\n');
+    await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now(), token, ...(capacityBoot ? { capacityBoot } : {}) } satisfies LockOwner) + '\n');
     const stat = await handle.stat();
     return { handle, token, dev: stat.dev, ino: stat.ino };
   } catch (error) {
@@ -69,9 +111,14 @@ async function releaseOwnedLock(file: string, held: HeldLock): Promise<void> {
   }
 }
 
-async function lockCanBeRecovered(file: string, staleMs: number): Promise<boolean> {
+async function lockCanBeRecovered(file: string, staleMs: number, capacityBoot?: CapacityBootOwner): Promise<boolean> {
   try {
     const raw = JSON.parse(await fs.readFile(file, 'utf8')) as Partial<LockOwner>;
+    if (raw.capacityBoot !== undefined) {
+      const relation = capacityBootRelation(raw.capacityBoot, capacityBoot);
+      if (relation === 'unknown') return false;
+      if (relation === 'different' && typeof raw.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 0 && typeof raw.token === 'string' && nativeUUID.test(raw.token)) return true;
+    }
     if (typeof raw.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 0) {
       try {
         process.kill(raw.pid, 0);
@@ -112,7 +159,7 @@ async function acquireRecoveryGuard(file: string): Promise<fs.FileHandle | null>
   }
 }
 
-async function recoverAndAcquire(file: string, staleMs: number): Promise<HeldLock | null> {
+async function recoverAndAcquire(file: string, staleMs: number, capacityBoot?: CapacityBootOwner): Promise<HeldLock | null> {
   const recoveryFile = `${file}.recovery`;
   const recovery = await acquireRecoveryGuard(file);
   if (!recovery) return null;
@@ -122,13 +169,13 @@ async function recoverAndAcquire(file: string, staleMs: number): Promise<HeldLoc
     // attempt may already have replaced the stale owner.
     for (let attempt = 0; attempt < 100; attempt += 1) {
       if (await exists(file)) {
-        if (!(await lockCanBeRecovered(file, staleMs))) return null;
+        if (!(await lockCanBeRecovered(file, staleMs, capacityBoot))) return null;
         await fs.unlink(file).catch(error => {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         });
       }
       try {
-        return await openOwnedLock(file);
+        return await openOwnedLock(file, capacityBoot);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         // A normal acquirer may have crossed the recovery-guard check immediately before we
@@ -166,6 +213,7 @@ export async function withFileLock<T>(
 ): Promise<T> {
   const timeoutMs = options.timeoutMs ?? lockPatience.getStore() ?? 5000;
   const staleMs = options.staleMs ?? 60_000;
+  const capacityBoot = await capacityBootOwner(file);
   const started = Date.now();
   const recoveryFile = `${file}.recovery`;
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -181,7 +229,7 @@ export async function withFileLock<T>(
         await sleep(10);
         continue;
       }
-      held = await openOwnedLock(file);
+      held = await openOwnedLock(file, capacityBoot);
       if (await exists(recoveryFile)) {
         await releaseOwnedLock(file, held);
         held = null;
@@ -199,8 +247,8 @@ export async function withFileLock<T>(
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== 'EEXIST') throw error;
 
-      if (await lockCanBeRecovered(file, staleMs)) {
-        const recovered = await recoverAndAcquire(file, staleMs);
+      if (await lockCanBeRecovered(file, staleMs, capacityBoot)) {
+        const recovered = await recoverAndAcquire(file, staleMs, capacityBoot);
         if (recovered) {
           try {
             return await fn();
