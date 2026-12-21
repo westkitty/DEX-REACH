@@ -8,6 +8,8 @@ import type { AccessSnapshot } from '../shared/protocol.js';
 export type RuntimeStatus = {
   pid: number;
   connected: boolean;
+  /** ISO time of an accepted gateway hello_ack for this socket. */
+  registeredAt?: string | null;
   gateway: string;
   access: AccessSnapshot;
   updatedAt: string;
@@ -27,7 +29,10 @@ export async function writeRuntimeStatus(nodeId: string, status: RuntimeStatus, 
 export async function readRuntimeStatus(nodeId: string, dir = stateDir(), maxAgeMs = 15_000): Promise<RuntimeStatus | null> {
   try {
     const parsed = JSON.parse(await fs.readFile(runtimeFile(nodeId, dir), 'utf8')) as RuntimeStatus;
-    if (Date.now() - Date.parse(parsed.updatedAt) > maxAgeMs) return null;
+    if (!parsed || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 1 || typeof parsed.connected !== 'boolean') return null;
+    const observed = Date.parse(parsed.updatedAt);
+    const age = Date.now() - observed;
+    if (!Number.isFinite(age) || age < -1000 || age > maxAgeMs) return null;
     return parsed;
   } catch {
     return null;

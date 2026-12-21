@@ -51,7 +51,8 @@ This is a safer local control surface, **not** a durable-task reconciler or a ge
 ## Safe first-version scope
 
 - Independent AppKit menu-bar application (macOS 13+, Apple Silicon or Intel), no web view, no gateway dependency and no new listener.
-- Low-frequency (20-second) local `launchctl print` probes for exact allowlisted services; unknown and absent states are not presented as healthy. Running services are labeled as **liveness only, not proof of execution capacity**.
+- Every 10 seconds, bounded, concurrent local `launchctl print` probes check the allowlisted services. Unknown remains unknown, and running remains liveness only.
+- The gateway link and owner access are independent rows. A fresh, owner-only node heartbeat with a gateway acknowledgement is **CONNECTED**; open transport without acknowledgement is explicitly unverified. An unreadable or stale heartbeat cannot be reported as a disconnect or a healthy link. The owner policy row is read independently and will show an expired grant's fallback mode.
 - On-demand read-only **Inspect coordinator capacity** invokes the existing owner CLI `work-status`; it is not polled in the background and may report unavailable when the CLI is under pressure.
 - Owner policy **OFF** through the existing local `npm run dex -- disable` CLI, not by changing private policy files or contacting the gateway.
 - Start only positively observed stopped LaunchAgents, without using `kickstart -k`.
@@ -95,7 +96,7 @@ To keep it available after login, add `~/Applications/DEX Panic.app` in macOS **
 
 ## Emergency usage
 
-1. Click the shield icon in the menu bar. Choose **Open Recovery Deck** for the four-layer truth display and local black-box history, or use the compact menu directly. Required DEX services appear with `running`, `stopped`, `notInstalled`, or `unknown` states.
+1. Click the shield icon in the menu bar. Choose **Open Recovery Deck** for the layered truth display and local black-box history, or use the compact menu directly. Required DEX services appear with `running`, `stopped`, `notInstalled`, or `unknown` states.
 2. If services are running but jobs still stall, choose **Inspect coordinator capacity (read-only)**. This can expose CPU/memory pressure, lease pressure and uncoordinated workloads without assuming DEX is healthy.
 3. Choose **STOP NEW REMOTE AI EXECUTION** to request the owner-local policy switch to OFF, then verify it through a second owner-local read. The command requires a functioning local DEX checkout and Node/npm; it reports OFF NOT VERIFIED rather than bypassing policy or claiming success when unavailable.
 4. Choose **Show owner access status** to read the authoritative CLI output. Do not assume OFF based solely on UI color or a command's exit code.

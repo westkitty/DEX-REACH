@@ -138,6 +138,7 @@ public struct DiagnosticSnapshot {
     public let logFull: Bool
     public let incidents: [IncidentRecord]
     public let capturedAt: Date
+    public let reach: ReachObservation
 
     public init(probes: [ServiceProbe],
                 services: [ManagedService] = ServiceRegistry.reach,
@@ -148,7 +149,7 @@ public struct DiagnosticSnapshot {
                 classifiedWork: [WorkHost: ClassifiedWorkSnapshot] = [:],
                 taskAutopsies: [WorkHost: TaskAutopsySnapshot] = [:],
                 authorityNote: String, authorityChecked: Date?, logFull: Bool,
-                incidents: [IncidentRecord], capturedAt: Date = Date()) {
+                incidents: [IncidentRecord], capturedAt: Date = Date(), reach: ReachObservation = .unknown) {
         self.probes = probes
         self.services = services
         self.lastConfirmedRunning = lastConfirmedRunning
@@ -166,6 +167,7 @@ public struct DiagnosticSnapshot {
         self.logFull = logFull
         self.incidents = incidents
         self.capturedAt = capturedAt
+        self.reach = reach
     }
 }
 
@@ -223,7 +225,7 @@ public enum DiagnosticReport {
         let health = HealthClassifier.classify(snapshot.probes, services: snapshot.services)
         var lines: [String] = [
             "DEX//PANIC SHARE-SAFE DIAGNOSTIC REPORT",
-            "Format: 3 | App: 0.3.0 | Source: owner-local recovery controller",
+            "Format: 4 | App: 0.3.6 | Source: owner-local recovery controller",
             "Captured (UTC): \(time(snapshot.capturedAt))",
             "Last service snapshot (UTC): \(time(snapshot.lastChecked))",
             "Snapshot age (seconds): \(snapshot.lastChecked.map { max(0, Int(snapshot.capturedAt.timeIntervalSince($0))) }.map(String.init) ?? "not observed")",
@@ -252,7 +254,12 @@ public enum DiagnosticReport {
         let authority = allowedAuthority.contains(snapshot.authorityNote) ? snapshot.authorityNote : "NOT VERIFIED"
         lines += [
             "",
-            "OTHER EVIDENCE (on-demand, not continuously monitored)",
+            "GATEWAY LINK (owner-local node observation)",
+            "Gateway: \(snapshot.reach.connection.label)",
+            "Last heartbeat (UTC): \(time(snapshot.reach.heartbeatAt))",
+            "Link acknowledged since (UTC): \(time(snapshot.reach.registeredAt))",
+            "",
+            "OTHER EVIDENCE (admission and tasks are on-demand)",
             "Work admission: \(capacity) | last inspection (UTC): \(time(snapshot.admissionChecked))",
             "Work memory pressure: \(snapshot.workEvidence?.memory ?? "not inspected")",
             "Work CPU pressure: \(snapshot.workEvidence?.cpu ?? "not inspected")",

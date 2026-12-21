@@ -6,6 +6,7 @@ import RecoveryCore
 /// Owner-local presentation state. It does not own execution, credentials or task truth.
 final class RecoveryDeckModel: ObservableObject {
     @Published var probes: [ServiceProbe] = []
+    @Published var reach = ReachObservation.unknown
     @Published var lastChecked: Date?
     @Published var incidents: [IncidentRecord] = []
     @Published var actionInFlight = false
@@ -157,6 +158,8 @@ struct RecoveryDeckView: View {
                 .foregroundColor(DeckInk.bone)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
+                truthCell("GATEWAY LINK", detail: model.reach.connection.label,
+                          accent: model.reach.connection == .registered ? DeckInk.aqua : DeckInk.warning)
                 truthCell("SERVICES", detail: model.health == .healthy ? "Required daemons running" : (model.health == .unknown ? "Check incomplete" : "Confirmed fault"), accent: signalColor)
                 truthCell("ADMISSION", detail: model.capacityNote,
                           accent: model.capacityNote.hasPrefix("AVAILABLE") ? DeckInk.aqua : DeckInk.warning)

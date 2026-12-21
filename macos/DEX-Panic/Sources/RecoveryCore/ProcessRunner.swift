@@ -1,4 +1,9 @@
 import Foundation
+#if os(Linux)
+import Glibc
+#else
+import Darwin
+#endif
 
 public struct CommandSpec {
     public let executable: String
@@ -56,44 +61,53 @@ public struct SystemProcessRunner: CommandRunning {
         process.currentDirectoryURL = spec.workingDirectory
         if let environment = spec.environment { process.environment = environment }
 
-        // Redirect output to a private temporary file so a large launchctl/status response
-        // cannot fill a pipe and deadlock the recovery UI. Never persist raw output in logs.
-        let outputURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dex-panic-\(UUID().uuidString).tmp")
-        guard FileManager.default.createFile(atPath: outputURL.path, contents: nil,
-                                             attributes: [.posixPermissions: 0o600]) else {
-            return CommandResult(exitCode: nil, timedOut: false, startError: "Private output capture unavailable")
+        let pipe = Pipe()
+        let reader = pipe.fileHandleForReading
+        let writer = pipe.fileHandleForWriting
+        defer { try? reader.close(); try? writer.close() }
+        let fd = reader.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0,
+              fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(writer.fileDescriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+            return CommandResult(exitCode: nil, timedOut: false, startError: "Cannot configure output capture")
         }
-        defer { try? FileManager.default.removeItem(at: outputURL) }
-        guard let capture = try? FileHandle(forWritingTo: outputURL) else {
-            return CommandResult(exitCode: nil, timedOut: false, startError: "Cannot open output capture")
-        }
-        defer { try? capture.close() }
-        process.standardOutput = capture
-        process.standardError = capture
-
+        process.standardOutput = writer
+        process.standardError = writer
+        let completed = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in completed.signal() }
+        let timeout = spec.timeout.isFinite ? min(120, max(0.05, spec.timeout)) : 5
+        let deadline = DispatchTime.now() + timeout
         do { try process.run() }
         catch { return CommandResult(exitCode: nil, timedOut: false, startError: "Process launch failed") }
+        try? writer.close()
 
-        let completed = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .utility).async {
-            process.waitUntilExit()
-            completed.signal()
-        }
-        if completed.wait(timeout: .now() + max(1, spec.timeout)) == .timedOut {
-            // The effect of a timed-out owner command is UNKNOWN. This only stops the
-            // subprocess launched by this app; it never kills DEX services or retries it.
-            if process.isRunning { process.terminate() }
-            _ = completed.wait(timeout: .now() + 1)
-            return CommandResult(exitCode: nil, timedOut: true)
+        var output = Data()
+        var scratch = [UInt8](repeating: 0, count: 8192)
+        func drainAvailable() {
+            for _ in 0..<32 {
+                let count = scratch.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { return }
+                let keep = min(count, spec.maxOutputBytes - output.count)
+                if keep > 0 { output.append(contentsOf: scratch.prefix(keep)) }
+            }
         }
 
-        capture.synchronizeFile()
-        // Reading only the first bounded bytes avoids loading an unbounded CLI response.
-        let reader = try? FileHandle(forReadingFrom: outputURL)
-        let limited = (try? reader?.read(upToCount: spec.maxOutputBytes)) ?? Data()
-        try? reader?.close()
+        while true {
+            drainAvailable()
+            if !process.isRunning { break }
+            let now = DispatchTime.now()
+            if now >= deadline {
+                // Stop only the child observation, never the observed service.
+                if process.isRunning { process.terminate() }
+                return CommandResult(exitCode: nil, timedOut: true)
+            }
+            if completed.wait(timeout: min(deadline, now + .milliseconds(10))) == .success { break }
+        }
+        // A descendant can retain the pipe; use only bytes already available.
+        drainAvailable()
         return CommandResult(exitCode: process.terminationStatus, timedOut: false,
-                             output: String(decoding: limited, as: UTF8.self))
+                             output: String(decoding: output, as: UTF8.self))
     }
 }
